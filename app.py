@@ -31,7 +31,6 @@ TOL_DIF_VALOR_PCT = 0.005    # ... e acima de 0,5% do valor da NF
 
 ST_LANCADA = "✅ NF Lançada"
 ST_RESOLVIDO = "✅ Resolvido Painel"
-ST_OUTRO_FORN = "🚨 NF LANÇADA EM OUTRO FORNECEDOR"
 ST_INCONS = "🚨 INCONSISTÊNCIA, VERIFICAR DADOS DO LANÇAMENTO"
 ST_VERIF = "⚠️ Para Verificação"
 ST_CONTRATO = "📄 Vínculo Contratual"
@@ -39,7 +38,7 @@ ST_SEM_HIST = "❌ Sem Histórico"
 ST_SUBST = "🔄 NF Substituída"
 ST_CANC = "❌ NF Cancelada"
 
-ORDEM_STATUS = [ST_OUTRO_FORN, ST_INCONS, ST_VERIF, ST_CONTRATO, ST_SEM_HIST,
+ORDEM_STATUS = [ST_INCONS, ST_VERIF, ST_CONTRATO, ST_SEM_HIST,
                 ST_SUBST, ST_CANC, ST_RESOLVIDO, ST_LANCADA]
 STATUS_RESOLVIDOS = {ST_LANCADA, ST_RESOLVIDO, ST_CANC, ST_SUBST}
 
@@ -152,6 +151,19 @@ def brl(v):
     if pd.isna(v):
         return "-"
     return "R$ " + f"{v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+_PALAVRAS_GENERICAS = {'ltda', 'eireli', 'comercio', 'servicos', 'servico', 'industria', 'brasil',
+                       'engenharia', 'construcoes', 'construtora', 'empresa', 'distribuidora',
+                       'transportes', 'solucoes', 'equipamentos', 'materiais'}
+
+
+def nomes_parecidos(a, b):
+    """True se os nomes compartilham alguma palavra relevante (>= 5 letras, não genérica)."""
+    def palavras(s):
+        s = unicodedata.normalize('NFKD', to_str(s)).encode('ascii', 'ignore').decode().lower()
+        return {p for p in re.findall(r'[a-z]+', s) if len(p) >= 5 and p not in _PALAVRAS_GENERICAS}
+    return bool(palavras(a) & palavras(b))
 
 
 def chave(cnpj, nf):
@@ -549,6 +561,10 @@ def processar(tipo, cod_obra_in, arqs):
         .apply(lambda x: ", ".join(sorted(set(x)))).to_dict() if not cts.empty else {}
 
     # ---------- 8. STATUS DE CADA NF ----------
+    nome_por_cnpj = {}
+    for cod, c in mapa_cnpj.items():
+        nome_por_cnpj.setdefault(c, mapa_nome.get(cod, cod))
+
     linhas = []
     for r in nf.to_dict('records'):
         k, cnpj, nfn, v = r['chave'], r['CNPJ emitente'], r['nf_limpa'], r['_valor']
@@ -567,19 +583,20 @@ def processar(tipo, cod_obra_in, arqs):
             status = ST_INCONS
             indicios.append("NF lançada em outra filial (mesma raiz de CNPJ)")
         else:
-            outros = []
+            # Status SEMPRE decidido por CNPJ + nº da NF.
+            status = ST_VERIF if cnpj in cnpjs_hist else ST_SEM_HIST
+            # Mesmo nº e valor em OUTRO CNPJ: apenas observação (pode ser coincidência).
             if pd.notna(v) and nfn:
-                outros = [(c, d) for c, d in idx_nf_valor.get((nfn, round(v, 2)), [])
-                          if c[:8] != cnpj[:8]]
-            if outros:
-                status = ST_OUTRO_FORN
-                c2, d2 = outros[0]
-                nome2 = mapa_nome.get(next((cod for cod, cc in mapa_cnpj.items() if cc == c2), ""), c2)
-                indicios.append(f"Mesmo nº e valor lançado em '{d2}' do fornecedor {nome2}")
-            elif cnpj in cnpjs_hist:
-                status = ST_VERIF
-            else:
-                status = ST_SEM_HIST
+                for c2, d2 in idx_nf_valor.get((nfn, round(v, 2)), []):
+                    if c2[:8] == cnpj[:8]:
+                        continue
+                    nome2 = nome_por_cnpj.get(c2, c2)
+                    parecido = nomes_parecidos(r['Emitente'], nome2)
+                    indicios.append(
+                        f"ℹ️ Mesmo nº e valor lançados em '{d2}' no credor {nome2} (CNPJ {c2})"
+                        + (" – NOME PARECIDO, conferir cadastro do credor" if parecido
+                           else " – CNPJ diferente, provável coincidência"))
+                    break
 
         if status in (ST_CANC, ST_SUBST) and k in lanc_global:
             indicios.append("🚨 NF cancelada/substituída, mas LANÇADA no Painel/Financeiro")
@@ -641,7 +658,7 @@ def processar(tipo, cod_obra_in, arqs):
 
     # Aba 3: contrato + pedidos sem título no financeiro
     def status_ct(r):
-        if r['Status'] in (ST_LANCADA, ST_CANC, ST_SUBST, ST_INCONS, ST_OUTRO_FORN):
+        if r['Status'] in (ST_LANCADA, ST_CANC, ST_SUBST, ST_INCONS):
             return r['Status']
         if r['Contrato']:
             return ST_CONTRATO
@@ -703,7 +720,6 @@ def processar(tipo, cod_obra_in, arqs):
 # =====================================================================
 
 CORES_STATUS = [
-    ("NF LANÇADA EM OUTRO", '#F8CBAD', '#9C0006'),
     ("INCONSISTÊNCIA", '#FFC7CE', '#9C0006'),
     ("Para Verificação", '#FFEB9C', '#7F6000'),
     ("Vínculo Contratual", '#DDEBF7', '#1F4E78'),
@@ -775,7 +791,7 @@ def main():
 ### Regra de Baixas Globais:
 - **Baixa Automática:** NFs lançadas no **Painel** + **Títulos/Financeiro** (todas as obras).
 - **Status Pendentes e Pedidos:** filtrado **exclusivamente pela SUA OBRA**.
-- **Cruzamento por valor:** aponta NF lançada em outro fornecedor, nº de NF possivelmente digitado errado,
+- **Status sempre por CNPJ + nº da NF.** Coluna *Indícios* (só informativa): mesmo nº/valor em outro CNPJ, nº possivelmente digitado errado,
   divergência de valor com o financeiro e NF em mais de um título (duplicidade).
 - **Aba 4. EM ABERTO:** pedidos ativos da obra sem NF/entrada vinculada (desconsidera cancelados/encerrados).
 ### Instruções de uso:
